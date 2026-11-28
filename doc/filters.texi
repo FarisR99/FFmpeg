@@ -28222,6 +28222,74 @@ JPEG (full) range
 @end table
 
 @anchor{overlay_cuda}
+@section framegen_cuda
+
+Multiply the frame rate with NVIDIA Video Frame Generation, an AI model from
+the Maxine Video Effects SDK that generates frames between each pair of input
+frames. Each input frame is output unchanged, followed by
+@option{multiplier} - 1 generated frames, so N input frames give
+(N - 1) * @option{multiplier} + 1 output frames.
+
+The input must be CUDA frames in @code{nv12} or @code{p010} (even size),
+8-bit packed RGB (@code{rgba}, @code{bgra}, @code{rgb0} or @code{bgr0}), or
+@code{x2bgr10}, at least 640x360. The output has the same format. The model
+works on 8-bit RGB, or on 10-bit RGB for @code{p010} and @code{x2bgr10}, so
+10-bit video such as HDR10 keeps its precision; YUV is converted to and from
+RGB with the input's colour description. Alpha is not kept.
+
+There is no pair across a missing timestamp or a timestamp that goes
+backwards (such as a seek); the frame after one is passed through and starts
+a new pair.
+
+This filter requires Windows and an NVIDIA Ada (RTX 40 series) or newer GPU.
+The SDK is not linked; it is loaded at runtime from @file{NVVideoEffects.dll}
+and @file{NVCVImage.dll}, which need the model,
+@file{nvVFXVideoFrameGeneration.dll}. Place all three next to the executable.
+
+It accepts the following parameters:
+
+@table @option
+@item multiplier
+Multiply the frame rate by this, from 2 to 8. Default is 2.
+
+@item mode
+The model's complexity. Higher is slower and slightly closer to real frames.
+@table @samp
+@item low
+@item medium
+@item high
+@end table
+Default is @samp{medium}.
+
+@item shot_change
+Detect cuts, and repeat a frame instead of interpolating across one. Default
+is @code{true}.
+@end table
+
+Unlike @ref{fruc_cuda}, it only multiplies the frame rate; use fruc_cuda for
+other rates, such as 60 fps from 24 fps.
+
+@subsection Examples
+
+@itemize
+@item
+Double the frame rate of a decoded video and encode it:
+@example
+ffmpeg -hwaccel cuda -hwaccel_output_format cuda -i INPUT \
+  -vf "framegen_cuda" -c:v hevc_nvenc OUTPUT
+@end example
+
+@item
+Upscale to HDR10 at twice the frame rate, generating frames from the HDR
+output in 10 bits:
+@example
+ffmpeg -hwaccel cuda -hwaccel_output_format cuda -i INPUT \
+  -vf "vsr_cuda=w=3840:h=2160:format=rgba,truehdr_cuda,framegen_cuda" \
+  -c:v hevc_nvenc -profile:v main10 OUTPUT
+@end example
+@end itemize
+
+@anchor{fruc_cuda}
 @section fruc_cuda
 
 Frame rate up-conversion with NVIDIA Optical Flow FRUC, which synthesises
