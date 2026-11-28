@@ -17,20 +17,23 @@
  */
 
 /*
- * Conversions between the formats vsr_cuda accepts and the 8-bit RGBA that
- * RTX Video Super Resolution works on.
+ * Conversions between NV12/P010 and packed RGB for the filters that feed
+ * NVIDIA's RGB-only effects (vsr_cuda, framegen_cuda). The RGB side is
+ * 8-bit RGBA, or with rgb10 packed 10-bit RGB (R in bits 0-9, G 10-19,
+ * B 20-29, AV_PIX_FMT_X2BGR10 and NVIDIA's NVCV_RGB10A2), full range.
  */
 
 extern "C" {
 
-/* Must match VSRConvParams in vf_vsr_cuda.c. */
-struct VSRConvParams {
+/* Must match FFCUDARGBYUVParams in rgb_yuv.h. */
+struct FFCUDARGBYUVParams {
     float m[3][3];       /* YUV->RGB (normalised Y, Cb, Cr) or RGB->YUV */
     float y_off, y_scale; /* Y code = y_off + y_scale * Y; and the inverse */
     float c_off, c_scale; /* the same for Cb and Cr */
     float cx, cy;        /* chroma sample position within a 2x2 block */
     int width, height;   /* luma size */
     int high_bit;        /* P010 instead of NV12 */
+    int rgb10;           /* packed 10-bit RGB instead of RGBA */
 };
 
 /* Only what FFmpeg's compat/cuda/cuda_runtime.h provides, for cuda_llvm. */
@@ -67,11 +70,16 @@ static __device__ unsigned char to_u8(float v)
     return (unsigned char)clampi(round_int(v * 255.0f), 0, 255);
 }
 
-/* NV12/P010 to RGBA, one thread per pixel, bilinear chroma. */
-__global__ void vsr_yuv_to_rgba(const unsigned char *src_y, int pitch_y,
-                                const unsigned char *src_uv, int pitch_uv,
-                                unsigned char *dst, int dst_pitch,
-                                VSRConvParams p)
+static __device__ unsigned int to_u10(float v)
+{
+    return (unsigned int)clampi(round_int(v * 1023.0f), 0, 1023);
+}
+
+/* NV12/P010 to RGB, one thread per pixel, bilinear chroma. */
+__global__ void rgbyuv_yuv_to_rgb(const unsigned char *src_y, int pitch_y,
+                                  const unsigned char *src_uv, int pitch_uv,
+                                  unsigned char *dst, int dst_pitch,
+                                  FFCUDARGBYUVParams p)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -98,19 +106,33 @@ __global__ void vsr_yuv_to_rgba(const unsigned char *src_y, int pitch_y,
     float Y  = (load_y(src_y, pitch_y, x, y, p.high_bit) - p.y_off) * p.y_scale;
     float cb = (u - p.c_off) * p.c_scale;
     float cr = (v - p.c_off) * p.c_scale;
+    float r = p.m[0][0] * Y + p.m[0][1] * cb + p.m[0][2] * cr;
+    float g = p.m[1][0] * Y + p.m[1][1] * cb + p.m[1][2] * cr;
+    float b = p.m[2][0] * Y + p.m[2][1] * cb + p.m[2][2] * cr;
 
-    unsigned char *out = dst + y * dst_pitch + 4 * x;
-    out[0] = to_u8(p.m[0][0] * Y + p.m[0][1] * cb + p.m[0][2] * cr);
-    out[1] = to_u8(p.m[1][0] * Y + p.m[1][1] * cb + p.m[1][2] * cr);
-    out[2] = to_u8(p.m[2][0] * Y + p.m[2][1] * cb + p.m[2][2] * cr);
-    out[3] = 255;
+    if (p.rgb10) {
+        unsigned int *out = (unsigned int *)(dst + y * dst_pitch) + x;
+        *out = to_u10(r) | (to_u10(g) << 10) | (to_u10(b) << 20) | (3u << 30);
+    } else {
+        unsigned char *out = dst + y * dst_pitch + 4 * x;
+        out[0] = to_u8(r);
+        out[1] = to_u8(g);
+        out[2] = to_u8(b);
+        out[3] = 255;
+    }
 }
 
 static __device__ float4 load_rgb(const unsigned char *src, int pitch,
-                                  int x, int y, const VSRConvParams &p)
+                                  int x, int y, const FFCUDARGBYUVParams &p)
 {
-    const unsigned char *px = src + clampi(y, 0, p.height - 1) * pitch +
-                              4 * clampi(x, 0, p.width - 1);
+    const unsigned char *row = src + clampi(y, 0, p.height - 1) * pitch;
+    const int cx = clampi(x, 0, p.width - 1);
+    if (p.rgb10) {
+        unsigned int c = ((const unsigned int *)row)[cx];
+        return make_float4((c & 1023) / 1023.0f, ((c >> 10) & 1023) / 1023.0f,
+                           ((c >> 20) & 1023) / 1023.0f, 1.0f);
+    }
+    const unsigned char *px = row + 4 * cx;
     return make_float4(px[0] / 255.0f, px[1] / 255.0f, px[2] / 255.0f, 1.0f);
 }
 
@@ -128,11 +150,11 @@ static __device__ float tent(float dx)
     return max(0.0f, 1.0f - fabsf(dx) * 0.5f);
 }
 
-/* RGBA to NV12/P010, one thread per 2x2 block. */
-__global__ void vsr_rgba_to_yuv(const unsigned char *src, int src_pitch,
-                                unsigned char *dst_y, int pitch_y,
-                                unsigned char *dst_uv, int pitch_uv,
-                                VSRConvParams p)
+/* RGB to NV12/P010, one thread per 2x2 block. */
+__global__ void rgbyuv_rgb_to_yuv(const unsigned char *src, int src_pitch,
+                                  unsigned char *dst_y, int pitch_y,
+                                  unsigned char *dst_uv, int pitch_uv,
+                                  FFCUDARGBYUVParams p)
 {
     int bx = blockIdx.x * blockDim.x + threadIdx.x;
     int by = blockIdx.y * blockDim.y + threadIdx.y;
@@ -172,9 +194,9 @@ __global__ void vsr_rgba_to_yuv(const unsigned char *src, int src_pitch,
 }
 
 /* RGBA <-> BGRA (and the 0 variants): swap R and B, one thread per pixel. */
-__global__ void vsr_swap_rb(const unsigned char *src, int src_pitch,
-                            unsigned char *dst, int dst_pitch,
-                            VSRConvParams p)
+__global__ void rgbyuv_swap_rb(const unsigned char *src, int src_pitch,
+                               unsigned char *dst, int dst_pitch,
+                               FFCUDARGBYUVParams p)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;

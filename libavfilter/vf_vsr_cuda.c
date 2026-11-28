@@ -41,13 +41,10 @@
 #include "formats.h"
 #include "scale_eval.h"
 
-#include "cuda/load_helper.h"
 #include "cuda/ngx.h"
+#include "cuda/rgb_yuv.h"
 
 #define CHECK_CU(x) FF_CUDA_CHECK_DL(ctx, s->hwctx->internal->cuda_dl, x)
-#define DIV_UP(a, b) (((a) + (b) - 1) / (b))
-#define BLOCKX 32
-#define BLOCKY 8
 
 /* NVSDK_NGX_VSR_QualityLevel values. */
 enum VSRQuality {
@@ -78,16 +75,6 @@ static const enum AVPixelFormat supported_formats[] = {
     AV_PIX_FMT_NV12, AV_PIX_FMT_P010,
 };
 
-/* Must match VSRConvParams in vf_vsr_cuda.cu. */
-typedef struct VSRConvParams {
-    float m[3][3];
-    float y_off, y_scale;
-    float c_off, c_scale;
-    float cx, cy;
-    int width, height;
-    int high_bit;
-} VSRConvParams;
-
 typedef struct VSRCUDAContext {
     const AVClass *class;
 
@@ -104,12 +91,11 @@ typedef struct VSRCUDAContext {
     AVBufferRef *frames_ctx;
     CUstream cu_stream;
     CUevent ev_in, ev_out;
-    CUmodule cu_module;
-    CUfunction cu_yuv_to_rgba, cu_rgba_to_yuv, cu_swap_rb;
+    FFCUDARGBYUV conv;
 
     enum AVPixelFormat in_fmt, out_fmt;
     enum VSRConv in_conv, out_conv;
-    VSRConvParams in_params, out_params;
+    FFCUDARGBYUVParams in_params, out_params;
     enum AVColorSpace out_csp;
     enum AVColorRange out_range;
     enum AVChromaLocation out_loc;
@@ -121,22 +107,12 @@ typedef struct VSRCUDAContext {
     FFNGX ngx;
 } VSRCUDAContext;
 
-/* The YCbCr matrices the conversion kernels implement. */
-static int matrix_is_supported(enum AVColorSpace csp)
-{
-    return av_csp_luma_coeffs_from_avcsp(csp) &&
-           csp != AVCOL_SPC_RGB       && csp != AVCOL_SPC_BT2020_CL &&
-           csp != AVCOL_SPC_YCGCO     && csp != AVCOL_SPC_YCGCO_RE &&
-           csp != AVCOL_SPC_YCGCO_RO  && csp != AVCOL_SPC_ICTCP &&
-           csp != AVCOL_SPC_IPT_C2;
-}
-
 static av_cold int vsr_init(AVFilterContext *ctx)
 {
     VSRCUDAContext *s = ctx->priv;
 
     if (s->opt_color_matrix != AVCOL_SPC_UNSPECIFIED &&
-        !matrix_is_supported(s->opt_color_matrix)) {
+        !ff_cuda_rgbyuv_matrix_supported(s->opt_color_matrix)) {
         av_log(ctx, AV_LOG_ERROR, "Unsupported out_color_matrix %s.\n",
                av_color_space_name(s->opt_color_matrix));
         return AVERROR(EINVAL);
@@ -170,13 +146,11 @@ static av_cold void vsr_uninit(AVFilterContext *ctx)
             CHECK_CU(cu->cuEventDestroy(s->ev_in));
         if (s->ev_out)
             CHECK_CU(cu->cuEventDestroy(s->ev_out));
-        if (s->cu_module)
-            CHECK_CU(cu->cuModuleUnload(s->cu_module));
+        ff_cuda_rgbyuv_unload(ctx, s->hwctx, &s->conv);
         CHECK_CU(cu->cuCtxPopCurrent(&dummy));
     }
     s->rgba_in = s->rgba_out = 0;
     s->ev_in = s->ev_out = NULL;
-    s->cu_module = NULL;
 
     av_buffer_unref(&s->frames_ctx);
 }
@@ -198,27 +172,6 @@ static enum VSRConv format_conv(enum AVPixelFormat fmt)
     case AV_PIX_FMT_P010: return CONV_YUV;
     default:              return CONV_NONE;
     }
-}
-
-/*
- * The matrices YUV output can have. Negotiation picks the first one when
- * nothing narrows the list, as for RGB input, so BT.601 comes first, as in
- * scale_cuda.
- */
-static AVFilterFormats *yuv_color_spaces(void)
-{
-    AVFilterFormats *ret = NULL;
-
-    if (ff_add_format(&ret, AVCOL_SPC_SMPTE170M) < 0 ||
-        ff_add_format(&ret, AVCOL_SPC_UNSPECIFIED) < 0)
-        return NULL;
-    for (int csp = 0; csp < AVCOL_SPC_NB; csp++) {
-        if (csp == AVCOL_SPC_SMPTE170M || !matrix_is_supported(csp))
-            continue;
-        if (ff_add_format(&ret, csp) < 0)
-            return NULL;
-    }
-    return ret;
 }
 
 /*
@@ -254,7 +207,7 @@ static int vsr_query_formats(const AVFilterContext *ctx,
     else if (s->opt_color_matrix != AVCOL_SPC_UNSPECIFIED)
         formats = ff_make_formats_list_singleton(s->opt_color_matrix);
     else if (out_conv == CONV_YUV)
-        formats = yuv_color_spaces();
+        formats = ff_cuda_rgbyuv_color_spaces();
     else
         formats = ff_all_color_spaces();
     if ((ret = ff_formats_ref(formats, &cfg_out[0]->color_spaces)) < 0)
@@ -277,83 +230,6 @@ static int vsr_query_formats(const AVFilterContext *ctx,
     return ff_formats_ref(formats, &cfg_out[0]->chroma_locations);
 }
 
-/* Chroma sample position within a 2x2 luma block. */
-static void chroma_position(enum AVChromaLocation loc, float *cx, float *cy)
-{
-    switch (loc) {
-    case AVCHROMA_LOC_CENTER:     *cx = 0.5f; *cy = 0.5f; break;
-    case AVCHROMA_LOC_TOPLEFT:    *cx = 0.0f; *cy = 0.0f; break;
-    case AVCHROMA_LOC_TOP:        *cx = 0.5f; *cy = 0.0f; break;
-    case AVCHROMA_LOC_BOTTOMLEFT: *cx = 0.0f; *cy = 1.0f; break;
-    case AVCHROMA_LOC_BOTTOM:     *cx = 0.5f; *cy = 1.0f; break;
-    default:                      *cx = 0.0f; *cy = 0.5f; break; /* left */
-    }
-}
-
-/*
- * Fill p for a YUV format: to_rgb selects YUV->RGB (input) or RGB->YUV
- * (output). Like scale_cuda and swscale, unspecified means BT.601 limited.
- */
-static int set_yuv_params(AVFilterContext *ctx, VSRConvParams *p, int to_rgb,
-                          enum AVPixelFormat fmt, enum AVColorSpace csp,
-                          enum AVColorRange range, enum AVChromaLocation loc,
-                          int w, int h)
-{
-    const AVLumaCoefficients *coeffs;
-    const int high = fmt == AV_PIX_FMT_P010;
-    const int full = range == AVCOL_RANGE_JPEG;
-    const float y_off   = full ? 0.0f : (high ? 64.0f : 16.0f);
-    const float y_span  = full ? (high ? 1023.0f : 255.0f) : (high ? 876.0f : 219.0f);
-    const float c_off   = high ? 512.0f : 128.0f;
-    const float c_span  = full ? (high ? 1023.0f : 255.0f) : (high ? 896.0f : 224.0f);
-    double kr, kg, kb;
-
-    if (csp == AVCOL_SPC_UNSPECIFIED)
-        csp = AVCOL_SPC_SMPTE170M;
-    if (!matrix_is_supported(csp)) {
-        av_log(ctx, AV_LOG_ERROR, "Unsupported YCbCr matrix %s.\n",
-               av_color_space_name(csp));
-        return AVERROR(ENOSYS);
-    }
-    coeffs = av_csp_luma_coeffs_from_avcsp(csp);
-    kr = av_q2d(coeffs->cr);
-    kg = av_q2d(coeffs->cg);
-    kb = av_q2d(coeffs->cb);
-
-    memset(p, 0, sizeof(*p));
-    if (to_rgb) {
-        p->m[0][0] = 1.0f; p->m[0][2] = 2.0 * (1.0 - kr);
-        p->m[1][0] = 1.0f; p->m[1][1] = -2.0 * kb * (1.0 - kb) / kg;
-                           p->m[1][2] = -2.0 * kr * (1.0 - kr) / kg;
-        p->m[2][0] = 1.0f; p->m[2][1] = 2.0 * (1.0 - kb);
-        p->y_scale = 1.0f / y_span;
-        p->c_scale = 1.0f / c_span;
-    } else {
-        p->m[0][0] = kr; p->m[0][1] = kg; p->m[0][2] = kb;
-        p->m[1][0] = -kr / (2.0 * (1.0 - kb));
-        p->m[1][1] = -kg / (2.0 * (1.0 - kb));
-        p->m[1][2] = 0.5f;
-        p->m[2][0] = 0.5f;
-        p->m[2][1] = -kg / (2.0 * (1.0 - kr));
-        p->m[2][2] = -kb / (2.0 * (1.0 - kr));
-        p->y_scale = y_span;
-        p->c_scale = c_span;
-    }
-    p->y_off    = y_off;
-    p->c_off    = c_off;
-    p->width    = w;
-    p->height   = h;
-    p->high_bit = high;
-    chroma_position(loc, &p->cx, &p->cy);
-
-    av_log(ctx, AV_LOG_VERBOSE, "%s %s: %s, %s range, %s chroma\n",
-           to_rgb ? "Input" : "Output", av_get_pix_fmt_name(fmt),
-           av_color_space_name(csp), full ? "full" : "limited",
-           av_chroma_location_name(loc == AVCHROMA_LOC_UNSPECIFIED ?
-                                   AVCHROMA_LOC_LEFT : loc));
-    return 0;
-}
-
 static av_cold int vsr_config_props(AVFilterLink *outlink)
 {
     AVFilterContext *ctx = outlink->src;
@@ -366,9 +242,6 @@ static av_cold int vsr_config_props(AVFilterLink *outlink)
     CudaFunctions *cu;
     CUcontext dummy;
     int w, h, ret;
-
-    extern const unsigned char ff_vf_vsr_cuda_ptx_data[];
-    extern const unsigned int ff_vf_vsr_cuda_ptx_len;
 
     if (!inl->hw_frames_ctx) {
         av_log(ctx, AV_LOG_ERROR, "No hw context provided on input\n");
@@ -422,9 +295,10 @@ static av_cold int vsr_config_props(AVFilterLink *outlink)
     s->out_params.width  = w;
     s->out_params.height = h;
     if (s->in_conv == CONV_YUV) {
-        ret = set_yuv_params(ctx, &s->in_params, 1, s->in_fmt, inlink->colorspace,
-                             inlink->color_range, inlink->chroma_location,
-                             inlink->w, inlink->h);
+        ret = ff_cuda_rgbyuv_set_params(ctx, &s->in_params, 1, s->in_fmt,
+                                        inlink->colorspace, inlink->color_range,
+                                        inlink->chroma_location,
+                                        inlink->w, inlink->h, 0);
         if (ret < 0)
             return ret;
     }
@@ -442,8 +316,9 @@ static av_cold int vsr_config_props(AVFilterLink *outlink)
                        inlink->chroma_location : AVCHROMA_LOC_LEFT;
         if (s->out_csp == AVCOL_SPC_UNSPECIFIED)
             s->out_csp = AVCOL_SPC_SMPTE170M;
-        ret = set_yuv_params(ctx, &s->out_params, 0, s->out_fmt, s->out_csp,
-                             s->out_range, s->out_loc, w, h);
+        ret = ff_cuda_rgbyuv_set_params(ctx, &s->out_params, 0, s->out_fmt,
+                                        s->out_csp, s->out_range, s->out_loc,
+                                        w, h, 0);
         if (ret < 0)
             return ret;
     }
@@ -482,19 +357,8 @@ static av_cold int vsr_config_props(AVFilterLink *outlink)
     if (ret < 0)
         return ret;
 
-    if (s->in_conv != CONV_NONE || s->out_conv != CONV_NONE) {
-        ret = ff_cuda_load_module(ctx, s->hwctx, &s->cu_module,
-                                  ff_vf_vsr_cuda_ptx_data, ff_vf_vsr_cuda_ptx_len);
-        if (ret >= 0)
-            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_yuv_to_rgba, s->cu_module,
-                                                   "vsr_yuv_to_rgba"));
-        if (ret >= 0)
-            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_rgba_to_yuv, s->cu_module,
-                                                   "vsr_rgba_to_yuv"));
-        if (ret >= 0)
-            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_swap_rb, s->cu_module,
-                                                   "vsr_swap_rb"));
-    }
+    if (s->in_conv != CONV_NONE || s->out_conv != CONV_NONE)
+        ret = ff_cuda_rgbyuv_load(ctx, s->hwctx, &s->conv);
     if (ret >= 0 && s->in_conv != CONV_NONE)
         ret = CHECK_CU(cu->cuMemAllocPitch(&s->rgba_in, &s->rgba_in_pitch,
                                            inlink->w * 4, inlink->h, 16));
@@ -524,49 +388,28 @@ static av_cold int vsr_config_props(AVFilterLink *outlink)
 static int convert_input(AVFilterContext *ctx, const AVFrame *in)
 {
     VSRCUDAContext *s = ctx->priv;
-    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
-    const VSRConvParams *p = &s->in_params;
-    int dst_pitch = s->rgba_in_pitch;
 
-    if (s->in_conv == CONV_YUV) {
-        int pitch_y = in->linesize[0], pitch_uv = in->linesize[1];
-        void *args[] = { (void *)&in->data[0], &pitch_y, (void *)&in->data[1], &pitch_uv,
-                         &s->rgba_in, &dst_pitch, (void *)p };
-        return CHECK_CU(cu->cuLaunchKernel(s->cu_yuv_to_rgba,
-                                           DIV_UP(p->width, BLOCKX), DIV_UP(p->height, BLOCKY), 1,
-                                           BLOCKX, BLOCKY, 1, 0, s->cu_stream, args, NULL));
-    } else {
-        int src_pitch = in->linesize[0];
-        void *args[] = { (void *)&in->data[0], &src_pitch, &s->rgba_in, &dst_pitch, (void *)p };
-        return CHECK_CU(cu->cuLaunchKernel(s->cu_swap_rb,
-                                           DIV_UP(p->width, BLOCKX), DIV_UP(p->height, BLOCKY), 1,
-                                           BLOCKX, BLOCKY, 1, 0, s->cu_stream, args, NULL));
-    }
+    if (s->in_conv == CONV_YUV)
+        return ff_cuda_rgbyuv_to_rgb(ctx, s->hwctx, &s->conv, s->cu_stream,
+                                     &s->in_params, in->data, in->linesize,
+                                     s->rgba_in, s->rgba_in_pitch);
+    return ff_cuda_rgbyuv_swap_rb(ctx, s->hwctx, &s->conv, s->cu_stream,
+                                  &s->in_params, (CUdeviceptr)in->data[0],
+                                  in->linesize[0], s->rgba_in, s->rgba_in_pitch);
 }
 
 /* Convert s->rgba_out into the output frame, on the filter's stream. */
 static int convert_output(AVFilterContext *ctx, AVFrame *out)
 {
     VSRCUDAContext *s = ctx->priv;
-    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
-    const VSRConvParams *p = &s->out_params;
-    int src_pitch = s->rgba_out_pitch;
 
-    if (s->out_conv == CONV_YUV) {
-        int pitch_y = out->linesize[0], pitch_uv = out->linesize[1];
-        void *args[] = { &s->rgba_out, &src_pitch, &out->data[0], &pitch_y,
-                         &out->data[1], &pitch_uv, (void *)p };
-        return CHECK_CU(cu->cuLaunchKernel(s->cu_rgba_to_yuv,
-                                           DIV_UP(DIV_UP(p->width, 2), BLOCKX),
-                                           DIV_UP(DIV_UP(p->height, 2), BLOCKY), 1,
-                                           BLOCKX, BLOCKY, 1, 0, s->cu_stream, args, NULL));
-    } else {
-        int dst_pitch = out->linesize[0];
-        void *args[] = { &s->rgba_out, &src_pitch, &out->data[0], &dst_pitch, (void *)p };
-        return CHECK_CU(cu->cuLaunchKernel(s->cu_swap_rb,
-                                           DIV_UP(p->width, BLOCKX), DIV_UP(p->height, BLOCKY), 1,
-                                           BLOCKX, BLOCKY, 1, 0, s->cu_stream, args, NULL));
-    }
+    if (s->out_conv == CONV_YUV)
+        return ff_cuda_rgbyuv_from_rgb(ctx, s->hwctx, &s->conv, s->cu_stream,
+                                       &s->out_params, s->rgba_out,
+                                       s->rgba_out_pitch, out->data, out->linesize);
+    return ff_cuda_rgbyuv_swap_rb(ctx, s->hwctx, &s->conv, s->cu_stream,
+                                  &s->out_params, s->rgba_out, s->rgba_out_pitch,
+                                  (CUdeviceptr)out->data[0], out->linesize[0]);
 }
 
 static int vsr_filter_frame(AVFilterLink *inlink, AVFrame *in)
