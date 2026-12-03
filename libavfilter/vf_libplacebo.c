@@ -134,6 +134,17 @@ typedef struct LibplaceboInput {
     int status;
 } LibplaceboInput;
 
+/* An output frame in system memory, rendered into its own textures and
+ * downloaded asynchronously */
+typedef struct LibplaceboOutput {
+    pl_tex tex[4];
+    AVFrame *frame; ///< NULL when the slot is free
+    int pending;    ///< planes still downloading; only changed by libplacebo
+                    ///< callbacks, which run on the thread calling into s->gpu
+} LibplaceboOutput;
+
+#define MAX_ASYNC_DEPTH 8
+
 enum fit_mode {
     FIT_FILL,
     FIT_CONTAIN,
@@ -157,8 +168,13 @@ typedef struct LibplaceboContext {
     pl_log log;
     pl_vulkan vulkan;
     pl_gpu gpu;
-    pl_tex tex[4];
     struct pl_custom_lut *lut;
+
+    /* software output frames, oldest first starting at out_head */
+    LibplaceboOutput outputs[MAX_ASYNC_DEPTH];
+    int out_head;
+    int nb_out;
+    int async_depth;
 
     /* dedicated renderer for linear output composition */
     pl_renderer linear_rr;
@@ -852,8 +868,16 @@ static void libplacebo_uninit(AVFilterContext *avctx)
 {
     LibplaceboContext *s = avctx->priv;
 
-    for (int i = 0; i < FF_ARRAY_ELEMS(s->tex); i++)
-        pl_tex_destroy(s->gpu, &s->tex[i]);
+    /* Pending downloads write into their frames from callbacks */
+    if (s->gpu && s->nb_out)
+        pl_gpu_finish(s->gpu);
+    for (int i = 0; i < MAX_ASYNC_DEPTH; i++) {
+        LibplaceboOutput *o = &s->outputs[i];
+        av_frame_free(&o->frame);
+        for (int j = 0; j < FF_ARRAY_ELEMS(o->tex); j++)
+            pl_tex_destroy(s->gpu, &o->tex[j]);
+    }
+    s->nb_out = 0;
     for (int i = 0; i < s->num_hooks; i++)
         pl_mpv_user_shader_destroy(&s->hooks[i]);
     if (s->inputs) {
@@ -933,7 +957,7 @@ static void update_crops(AVFilterContext *ctx, LibplaceboInput *in,
         s->var_values[VAR_SAR]    = q2d_fallback(inlink->sample_aspect_ratio, 1.0);
         s->var_values[VAR_IN_T]   = s->var_values[VAR_T]  = image_pts;
         s->var_values[VAR_OUT_T]  = s->var_values[VAR_OT] = target_pts;
-        s->var_values[VAR_N]      = outl->frame_count_out;
+        s->var_values[VAR_N]      = outl->frame_count_in + s->nb_out;
 
         /* Clear these explicitly to avoid leaking previous frames' state */
         s->var_values[VAR_CROP_W] = s->var_values[VAR_CW] = NAN;
@@ -1009,6 +1033,12 @@ static void update_crops(AVFilterContext *ctx, LibplaceboInput *in,
     }
 }
 
+static LibplaceboOutput *next_output(LibplaceboContext *s)
+{
+    av_assert1(s->nb_out < s->async_depth);
+    return &s->outputs[(s->out_head + s->nb_out) % s->async_depth];
+}
+
 static int map_output(LibplaceboContext *s, AVFrame *out, struct pl_frame *target)
 {
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(out->format);
@@ -1020,22 +1050,130 @@ static int map_output(LibplaceboContext *s, AVFrame *out, struct pl_frame *targe
             .map_dovi = false,
         ));
     } else {
-        ok = pl_frame_recreate_from_avframe(s->gpu, target, s->tex, out);
+        if (s->nb_out >= s->async_depth)
+            return AVERROR_BUG; /* finish_output() always leaves a free slot */
+        ok = pl_frame_recreate_from_avframe(s->gpu, target,
+                                            next_output(s)->tex, out);
     }
 
     return ok ? 0 : AVERROR_EXTERNAL;
 }
 
-static int unmap_output(LibplaceboContext *s, struct pl_frame *target, AVFrame *out)
+static void download_done_cb(void *priv)
 {
+    LibplaceboOutput *o = priv;
+    o->pending--;
+}
+
+/* Start downloading a rendered software frame, without waiting for it. On
+ * success, the slot owns the frame until emit_outputs() sends it. */
+static int start_download(LibplaceboContext *s, const struct pl_frame *target,
+                          AVFrame *out)
+{
+    LibplaceboOutput *o = next_output(s);
+
+    if (target->num_planes != av_pix_fmt_count_planes(out->format))
+        return AVERROR_EXTERNAL;
+
+    o->pending = target->num_planes;
+    for (int p = 0; p < target->num_planes; p++) {
+        bool ok = pl_tex_download(s->gpu, pl_tex_transfer_params(
+            .tex       = target->planes[p].texture,
+            .row_pitch = out->linesize[p],
+            .ptr       = out->data[p],
+            .callback  = download_done_cb,
+            .priv      = o,
+        ));
+        if (!ok) {
+            /* Earlier planes may still write into the frame */
+            pl_gpu_finish(s->gpu);
+            o->pending = 0;
+            return AVERROR_EXTERNAL;
+        }
+    }
+
+    pl_gpu_flush(s->gpu);
+    o->frame = out;
+    s->nb_out++;
+    return 0;
+}
+
+static int wait_output(LibplaceboContext *s, LibplaceboOutput *o)
+{
+    while (o->pending > 0) {
+        bool busy = false;
+        for (int p = 0; p < FF_ARRAY_ELEMS(o->tex) && o->tex[p]; p++)
+            busy |= pl_tex_poll(s->gpu, o->tex[p], UINT64_MAX);
+        if (!busy && o->pending > 0) {
+            /* Textures idle but callbacks not run yet: process everything */
+            pl_gpu_finish(s->gpu);
+            if (o->pending > 0)
+                return AVERROR_EXTERNAL;
+        }
+    }
+    return 0;
+}
+
+/* Send finished software frames, in order. Waits for the oldest ones while
+ * more than `keep` frames are in flight, and sends the rest only if their
+ * downloads have already completed. */
+static int emit_outputs(AVFilterContext *ctx, int keep)
+{
+    LibplaceboContext *s = ctx->priv;
+    int ret;
+
+    while (s->nb_out > 0) {
+        LibplaceboOutput *o = &s->outputs[s->out_head];
+        AVFrame *out;
+
+        if (o->pending > 0) {
+            if (s->nb_out > keep) {
+                if ((ret = wait_output(s, o)) < 0)
+                    return ret;
+            } else {
+                pl_tex_poll(s->gpu, o->tex[0], 0); /* runs finished callbacks */
+                if (o->pending > 0)
+                    break;
+            }
+        }
+
+        out = o->frame;
+        o->frame = NULL;
+        s->out_head = (s->out_head + 1) % s->async_depth;
+        s->nb_out--;
+        if ((ret = ff_filter_frame(ctx->outputs[0], out)) < 0)
+            return ret;
+    }
+
+    return 0;
+}
+
+/* Finish an output frame rendered into `target`: send hardware frames
+ * directly, and queue software frames behind their downloads */
+static int finish_output(AVFilterContext *ctx, struct pl_frame *target,
+                         AVFrame *out)
+{
+    LibplaceboContext *s = ctx->priv;
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(out->format);
+    int ret;
 
     if (desc->flags & AV_PIX_FMT_FLAG_HWACCEL) {
         pl_unmap_avframe(s->gpu, target);
-    } else if (!pl_download_avframe(s->gpu, target, out)) {
-        return AVERROR_EXTERNAL;
+        return ff_filter_frame(ctx->outputs[0], out);
     }
 
+    if ((ret = start_download(s, target, out)) < 0) {
+        av_frame_free(&out);
+        return ret;
+    }
+
+    if ((ret = emit_outputs(ctx, s->async_depth - 1)) < 0)
+        return ret;
+
+    /* The frame we rendered may still be downloading: run again, since the
+     * output still wants a frame */
+    if (s->nb_out)
+        ff_filter_set_ready(ctx, 100);
     return 0;
 }
 
@@ -1202,8 +1340,7 @@ props_done:
         pl_render_image(s->linear_rr, NULL, &target, &opts->params);
     }
 
-    RET(unmap_output(s, &target, out));
-    return ff_filter_frame(outlink, out);
+    return finish_output(ctx, &target, out);
 
 fail:
     av_frame_free(&out);
@@ -1332,9 +1469,13 @@ static int libplacebo_activate(AVFilterContext *ctx)
             return ret;
     }
 
+    /* Send any software frames whose downloads have finished */
+    if ((ret = emit_outputs(ctx, s->async_depth)) < 0)
+        return ret;
+
     if (ff_outlink_frame_wanted(outlink)) {
         if (s->fps.num) {
-            out_pts = outl->frame_count_out;
+            out_pts = outl->frame_count_in + s->nb_out;
         } else {
             /* Determine the PTS of the next frame from any active input */
             out_pts = INT64_MAX;
@@ -1408,6 +1549,8 @@ static int libplacebo_activate(AVFilterContext *ctx)
                     status = in->status;
                 }
             }
+            if ((ret = emit_outputs(ctx, 0)) < 0)
+                return ret;
             ff_outlink_set_status(outlink, status, status_pts);
             return 0;
         }
@@ -1737,6 +1880,8 @@ fail:
     { "sar", "Output sample aspect ratio (0 for automatic)", OFFSET(out_sar), AV_OPT_TYPE_RATIONAL, {.dbl = 0}, 0, INT_MAX, STATIC },                               \
     { "inherit_device", "Inherit the Vulkan device from the input's hardware frames context",                                                                       \
         OFFSET(inherit_device), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, .flags = STATIC },                                                                              \
+    { "async_depth", "Maximum number of software output frames downloading at once",                                                                                \
+        OFFSET(async_depth), AV_OPT_TYPE_INT, {.i64 = 3}, 1, MAX_ASYNC_DEPTH, .flags = STATIC },                                                                    \
     { "shader_cache",  "Set shader cache path", OFFSET(shader_cache), AV_OPT_TYPE_STRING, {.str = NULL}, .flags = STATIC },                                         \
     { "apply_filmgrain", "Apply film grain metadata", OFFSET(apply_filmgrain), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, DYNAMIC },                                       \
     { "apply_dolbyvision", "Apply Dolby Vision metadata", OFFSET(apply_dovi), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, DYNAMIC },                                        \
@@ -2172,12 +2317,14 @@ static int scene_output_frame(AVFilterContext *ctx, int64_t pts,
 
     RET(map_output(s, out, &target));
     ok = pl_compositor_render(s->scene->comp, &target, qparams, NULL);
-    RET(unmap_output(s, &target, out));
     if (!ok) {
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(out->format);
+        if (desc->flags & AV_PIX_FMT_FLAG_HWACCEL)
+            pl_unmap_avframe(s->gpu, &target);
         err = AVERROR_EXTERNAL;
         goto fail;
     }
-    return ff_filter_frame(outlink, out);
+    return finish_output(ctx, &target, out);
 
 fail:
     av_frame_free(&out);
@@ -2200,10 +2347,14 @@ static int scene_activate(AVFilterContext *ctx)
             return ret;
     }
 
+    /* Send any software frames whose downloads have finished */
+    if ((ret = emit_outputs(ctx, s->async_depth)) < 0)
+        return ret;
+
     if (!ff_outlink_frame_wanted(outlink))
         return FFERROR_NOT_READY;
 
-    const int64_t out_pts = outl->frame_count_out;
+    const int64_t out_pts = outl->frame_count_in + s->nb_out;
     const struct pl_queue_params qparams = *pl_queue_params(
         .pts            = TS2T(out_pts, outlink->time_base),
         .vsync_duration = av_q2d(outlink->time_base),
@@ -2236,6 +2387,8 @@ static int scene_activate(AVFilterContext *ctx)
             const int status = (intptr_t) comp->inputs[i]->user_data;
             if (!status || status == AVERROR_EOF)
                 return AVERROR_EXTERNAL;
+            if ((ret = emit_outputs(ctx, 0)) < 0)
+                return ret;
             ff_outlink_set_status(outlink, status, out_pts);
             return 0;
         }
@@ -2248,6 +2401,8 @@ static int scene_activate(AVFilterContext *ctx)
         return 0;
 
     if (st.status == PL_QUEUE_EOF) {
+        if ((ret = emit_outputs(ctx, 0)) < 0)
+            return ret;
         ff_outlink_set_status(outlink, AVERROR_EOF, out_pts);
         return 0;
     }

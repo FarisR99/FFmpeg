@@ -17369,6 +17369,14 @@ fail negotiation otherwise. Disabled by default.
 -init_hw_device vulkan=vk:0 -init_hw_device cuda@@vk -filter_hw_device cuda0 @dots{} -vf "hwupload=derive_device=vulkan,libplacebo=inherit_device=1"
 @end example
 
+@item async_depth
+When the output format is a software (system memory) format, the maximum
+number of output frames being downloaded from the GPU at once. With more than
+one, the filter renders the next frame while earlier ones download, at the cost
+of one more set of output textures and one frame of extra delay per frame in
+flight. A value of 1 waits for each download before returning the frame. Has no
+effect on Vulkan output. Range 1 to 8, default 3.
+
 @item colorspace
 @item color_primaries
 @item color_trc
